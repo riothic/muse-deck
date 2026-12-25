@@ -1035,8 +1035,14 @@ class MainActivity : AppCompatActivity() {
             filePathCallback = null
             fileChooserAccountId = null
             fileChooserFromPopup = false
+            // Pilihan jamak datang lewat clipData, tunggal lewat data.
             val uris = if (result.resultCode == RESULT_OK) {
-                WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                val clip = result.data?.clipData
+                if (clip != null && clip.itemCount > 0) {
+                    Array(clip.itemCount) { clip.getItemAt(it).uri }
+                } else {
+                    result.data?.data?.let { arrayOf(it) }
+                }
             } else {
                 null
             }
@@ -16085,6 +16091,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Intent pemilih file dengan semua tipe `accept` halaman. */
+    private fun uploadIntent(
+        params: WebChromeClient.FileChooserParams
+    ): Intent {
+        val map = android.webkit.MimeTypeMap.getSingleton()
+        val entries = params.acceptTypes.orEmpty()
+            .flatMap { it.split(',') }
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+        val mimes = entries.mapNotNull {
+            if ('/' in it) it
+            else map.getMimeTypeFromExtension(it.removePrefix("."))
+        }
+        // Ada tipe yang tidak dikenal: jangan saring apa pun.
+        val types = if (mimes.size == entries.size) mimes.distinct()
+        else emptyList()
+        return Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = types.singleOrNull() ?: "*/*"
+            if (types.size > 1) {
+                putExtra(Intent.EXTRA_MIME_TYPES, types.toTypedArray())
+            }
+            putExtra(
+                Intent.EXTRA_ALLOW_MULTIPLE,
+                params.mode ==
+                    WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+            )
+        }
+    }
+
     /** Jawab null file chooser milik akun/popup yang ditutup. */
     private fun cancelFileChooserFor(accountId: String?, fromPopup: Boolean?) {
         val match = (accountId == null ||
@@ -18092,7 +18128,9 @@ class MainActivity : AppCompatActivity() {
             this@MainActivity.filePathCallback = filePathCallback
             this@MainActivity.fileChooserAccountId = accountId
             this@MainActivity.fileChooserFromPopup = isPopup
-            val intent = fileChooserParams?.createIntent()
+            // createIntent() hanya memakai tipe accept pertama (bisa
+            // berupa ".png", bukan MIME) dan tidak mendukung pilih jamak.
+            val intent = fileChooserParams?.let { uploadIntent(it) }
             if (intent == null) {
                 this@MainActivity.filePathCallback = null
                 this@MainActivity.fileChooserAccountId = null
@@ -18655,8 +18693,10 @@ class MainActivity : AppCompatActivity() {
         val script = """
             (function() {
               var id = '$id';
-              fetch(${org.json.JSONObject.quote(blobUrl)})
-                .then(function(r) { return r.blob(); })
+              var url = ${org.json.JSONObject.quote(blobUrl)};
+              var kept = window.__museDeckBlob && window.__museDeckBlob(url);
+              (kept ? Promise.resolve(kept)
+                    : fetch(url).then(function(r) { return r.blob(); }))
                 .then(function(blob) {
                   var reader = blob.stream().getReader();
                   var seq = 0;
@@ -22893,6 +22933,23 @@ class MainActivity : AppCompatActivity() {
             (function() {
               if (window.__museDeckDownloadNames) return;
               window.__museDeckDownloadNames = true;
+              // Simpan objek Blob-nya: fetch(blob:) bisa ditolak CSP
+              // halaman atau URL-nya sudah di-revoke saat diunduh.
+              var blobs = new Map();
+              var create = URL.createObjectURL;
+              var revoke = URL.revokeObjectURL;
+              URL.createObjectURL = function(obj) {
+                var url = create.call(URL, obj);
+                if (obj instanceof Blob) blobs.set(url, obj);
+                return url;
+              };
+              URL.revokeObjectURL = function(url) {
+                revoke.call(URL, url);
+                setTimeout(function() { blobs.delete(url); }, 60000);
+              };
+              window.__museDeckBlob = function(url) {
+                return blobs.get(url);
+              };
               document.addEventListener('click', function(e) {
                 var a = e.target && e.target.closest
                   ? e.target.closest('a[download]') : null;
